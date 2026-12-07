@@ -56,6 +56,11 @@ class RetrievalNotFound(RetrievalError):
     status_code = 404
 
 
+class CopyNotFound(RetrievalError):
+    code = "copy_not_found"
+    status_code = 404
+
+
 class LinkExpired(RetrievalError):
     code = "link_expired"
     status_code = 410

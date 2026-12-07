@@ -12,6 +12,9 @@
 #   B. fill the 12 MiB shared hot quota (8 + 4 MiB) and observe HTTP 507 for
 #      the third retrieval while existing downloads keep working; release and
 #      confirm the space comes back.
+#   C. shared copy: request the SAME recording twice -> two independent links
+#      but only one hot copy and one copy's reserved bytes; release one link
+#      (410 for it, the other keeps working), release the last -> reclaimed.
 set -euo pipefail
 
 BASE="${BASE_URL:-http://127.0.0.1:8000}"
@@ -147,7 +150,61 @@ curl -fsS -X POST "$BASE/api/admin/reap" >/dev/null
 sleep 1
 curl -fsS "$BASE/healthz" | print_capacity
 
+# --------------------------------------- Scenario C: shared copy, many links
+echo; echo "[14] Scenario C: two requests for the SAME 8 MiB recording"
+RESP_C1="$(curl -fsS -X POST "$BASE/api/retrievals" -H 'Content-Type: application/json' \
+  -d '{"video_id":"cam-gate-03-20261206-1000","ttl_seconds":60}')"
+RESP_C2="$(curl -fsS -X POST "$BASE/api/retrievals" -H 'Content-Type: application/json' \
+  -d '{"video_id":"cam-gate-03-20261206-1000","ttl_seconds":30}')"
+RID_C1="$(printf '%s' "$RESP_C1" | jget retrieval_id)"
+RID_C2="$(printf '%s' "$RESP_C2" | jget retrieval_id)"
+COPY_C1="$(printf '%s' "$RESP_C1" | jget copy_id)"
+COPY_C2="$(printf '%s' "$RESP_C2" | jget copy_id)"
+echo "     link 1: $RID_C1 (copy $COPY_C1)"
+echo "     link 2: $RID_C2 (copy $COPY_C2)"
+[[ "$RID_C1" != "$RID_C2" && "$COPY_C1" == "$COPY_C2" ]] \
+  || { echo "expected two links sharing one copy" >&2; exit 1; }
+echo "     -> two distinct links, ONE shared copy"
+curl -fsS "$BASE/healthz" | print_capacity
+RESERVED_C="$(curl -fsS "$BASE/healthz" | python3 -c 'import json,sys; print(json.load(sys.stdin)["capacity"]["reserved_bytes"])')"
+[[ "$RESERVED_C" == "8388608" ]] || { echo "expected 8388608 reserved (one copy), got $RESERVED_C" >&2; exit 1; }
+echo "     -> only one copy's bytes (8 MiB) reserved for two links"
+
+echo "[15] copy view: one copy, two links:"
+curl -fsS "$BASE/api/copies/$COPY_C1" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+print("     copy=%s status=%s links=%d downloads=%d" % (d["copy_id"][:8], d["status"], d["link_count"], d["download_count"]))'
+
+echo "[16] both links download the same verified bytes:"
+curl -fsS -o "$WORK_FILE" "$BASE/api/retrievals/$RID_C1/download"
+[[ "$(sha256sum "$WORK_FILE" | awk '{print $1}')" == "$(manifest_digest cam-gate-03-20261206-1000)" ]] \
+  && echo "     link 1 checksum OK" || { echo "link 1 mismatch" >&2; exit 1; }
+curl -fsS -o "$WORK_FILE" "$BASE/api/retrievals/$RID_C2/download"
+[[ "$(sha256sum "$WORK_FILE" | awk '{print $1}')" == "$(manifest_digest cam-gate-03-20261206-1000)" ]] \
+  && echo "     link 2 checksum OK" || { echo "link 2 mismatch" >&2; exit 1; }
+
+echo "[17] release link 1 -> it returns 410 at once; link 2 keeps working:"
+curl -fsS -X DELETE "$BASE/api/retrievals/$RID_C1" >/dev/null
+CODE_C1="$(curl -sS -o "$EXPIRED_BODY" -w '%{http_code}' "$BASE/api/retrievals/$RID_C1/download")"
+echo "     link 1 after release: HTTP $CODE_C1"
+[[ "$CODE_C1" == "410" ]] || { echo "expected 410, got $CODE_C1" >&2; exit 1; }
+curl -fsS -o "$WORK_FILE" "$BASE/api/retrievals/$RID_C2/download" \
+  && echo "     link 2 still downloads OK"
+curl -fsS "$BASE/healthz" | print_capacity
+
+echo "[18] release link 2 (last one) -> copy reclaimed, quota returned:"
+curl -fsS -X DELETE "$BASE/api/retrievals/$RID_C2" >/dev/null
+for i in $(seq 1 50); do
+  ST="$(curl -fsS "$BASE/api/copies/$COPY_C1" | jget status)"
+  [[ "$ST" == "deleted" ]] && break
+  sleep 0.1
+done
+echo "     copy status: $ST"
+[[ "$ST" == "deleted" ]] || { echo "copy not reclaimed" >&2; exit 1; }
+curl -fsS "$BASE/healthz" | print_capacity
+
 echo; echo "=============================================================="
-echo " Demo finished: expiry+active-download and capacity scenarios"
-echo " both behaved as specified."
+echo " Demo finished: expiry+active-download, capacity and shared-copy"
+echo " scenarios all behaved as specified."
 echo "=============================================================="

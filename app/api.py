@@ -10,9 +10,11 @@ import anyio
 from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
-from .errors import HotCopyUnreadable, RetrievalError
+from .errors import HotCopyUnreadable
 from .schemas import (
     CapacityOut,
+    CopyListOut,
+    CopyOut,
     ReapReportOut,
     RetrievalCreate,
     RetrievalListOut,
@@ -64,14 +66,38 @@ def get_video(video_id: str, request: Request) -> VideoOut:
     "/retrievals",
     response_model=RetrievalOut,
     status_code=201,
-    summary="申请取回：完整校验后复制到热盘并签发可复用下载链接",
+    summary="申请取回：复用同录像的可用副本/进行中的取回，校验通过后签发独立计时的下载链接",
 )
 def create_retrieval(payload: RetrievalCreate, request: Request) -> RetrievalOut:
     manager = get_manager(request)
     # Blocking verification + copy run in FastAPI's worker thread pool because
     # this is a plain `def` endpoint; concurrent requests proceed in parallel.
+    # Requests for a recording that already has a usable (or in-flight) copy
+    # share that copy: no extra quota, one cold->hot transfer, one cold-side
+    # verification — each request still gets its own link and TTL.
     session = manager.start_retrieval(payload.video_id, payload.ttl_seconds)
     return _retrieval_out(session, request)
+
+
+@router.get(
+    "/copies",
+    response_model=CopyListOut,
+    summary="列出全部热盘副本（一个副本可被多条下载链接共享）",
+)
+def list_copies(request: Request) -> CopyListOut:
+    manager = get_manager(request)
+    items = [CopyOut.model_validate(copy.snapshot()) for copy in manager.list_copies()]
+    return CopyListOut(count=len(items), copies=items)
+
+
+@router.get(
+    "/copies/{copy_id}",
+    response_model=CopyOut,
+    summary="查询单个热盘副本（状态、链接数、活动下载数、清理状态）",
+)
+def get_copy(copy_id: str, request: Request) -> CopyOut:
+    manager = get_manager(request)
+    return CopyOut.model_validate(manager.get_copy(copy_id).snapshot())
 
 
 @router.get("/retrievals", response_model=RetrievalListOut, summary="列出全部取回会话")
@@ -84,7 +110,7 @@ def list_retrievals(request: Request) -> RetrievalListOut:
 @router.get(
     "/retrievals/{retrieval_id}",
     response_model=RetrievalOut,
-    summary="查询取回会话状态（剩余有效期、活动下载数、清理状态）",
+    summary="查询取回链接状态（剩余有效期、活动下载数、所属副本、清理状态）",
 )
 def get_retrieval(retrieval_id: str, request: Request) -> RetrievalOut:
     manager = get_manager(request)
@@ -109,7 +135,7 @@ def _release(retrieval_id: str, request: Request) -> RetrievalOut:
 @router.delete(
     "/retrievals/{retrieval_id}",
     response_model=RetrievalOut,
-    summary="主动释放：令链接立即到期；仍在进行的下载读完后再删除热盘副本",
+    summary="主动释放：令该链接立即到期；副本等所有链接失效且在途下载结束后再删除",
 )
 def delete_retrieval(retrieval_id: str, request: Request) -> RetrievalOut:
     return _release(retrieval_id, request)
@@ -176,6 +202,7 @@ async def download_retrieval(retrieval_id: str, request: Request):
         "Cache-Control": "no-store",
         "X-Content-SHA256": session.sha256,
         "X-Retrieval-Id": session.id,
+        "X-Copy-Id": session.copy_id,
         "X-Link-Expires-At": session.expires_at or "",
     }
     return StreamingResponse(

@@ -44,12 +44,15 @@ class RetrievalOut(BaseModel):
     model_config = ConfigDict(extra="allow")
 
     retrieval_id: str
+    copy_id: str
     video_id: str
     filename: str
     size_bytes: int
     sha256: str
     ttl_seconds: int
     status: str
+    copy_status: str = ""
+    links_on_copy: int = 1
     issued_at: str | None = None
     created_at: str
     expires_at: str | None = None
@@ -57,6 +60,8 @@ class RetrievalOut(BaseModel):
     expired: bool = False
     active_downloads: int = 0
     download_count: int = 0
+    copy_active_downloads: int = 0
+    copy_download_count: int = 0
     bytes_copied: int = 0
     copy_progress: float = 1.0
     error: str | None = None
@@ -64,6 +69,34 @@ class RetrievalOut(BaseModel):
     released_bytes: int = 0
     download_url: str
     download_url_absolute: str | None = None
+
+
+class CopyOut(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    copy_id: str
+    video_id: str
+    filename: str
+    size_bytes: int
+    sha256: str
+    status: str
+    created_at: str
+    ready_at: str | None = None
+    deleted_at: str | None = None
+    bytes_copied: int = 0
+    copy_progress: float = 1.0
+    active_downloads: int = 0
+    download_count: int = 0
+    link_count: int = 0
+    live_link_count: int = 0
+    links: list[str] = Field(default_factory=list)
+    released_bytes: int = 0
+    error: str | None = None
+
+
+class CopyListOut(BaseModel):
+    count: int
+    copies: list[CopyOut]
 
 
 class VideoListOut(BaseModel):
@@ -95,7 +128,7 @@ class HealthOut(BaseModel):
 
 
 class ReapItem(BaseModel):
-    retrieval_id: str
+    copy_id: str
     video_id: str | None = None
     size_bytes: int | None = None
     released_bytes: int | None = None

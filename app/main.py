@@ -63,8 +63,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         title="Cold-to-Hot Video Retrieval API",
         version=__version__,
         description=(
-            "值班事故排查：把冷存录像完整校验后取回热盘，签发可反复使用、带 TTL 的下载链接；"
-            "到期拒绝新下载，进行中的下载可读完，下载结束后删除热盘副本并归还共享字节配额。"
+            "值班事故排查：把冷存录像完整校验后取回热盘。同一录像共享一份热盘副本"
+            "（进行中的取回也被共用），每次申请签发独立计时、可反复使用的下载链接；"
+            "链接到期或释放后立即拒绝新下载，进行中的下载可读完；副本在所有链接失效"
+            "且在途下载结束后才删除，确认删除后归还共享字节配额。"
         ),
         lifespan=lifespan,
     )
@@ -87,9 +89,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/healthz", tags=["meta"], summary="健康检查与热盘容量台账")
     async def healthz() -> dict:
-        active = sum(
+        active_links = sum(
             1 for s in manager.list_sessions()
             if s.status == "ready" or s.status == "copying" or s.status == "deleting"
+        )
+        active_copies = sum(
+            1 for c in manager.list_copies()
+            if c.status in ("copying", "ready", "deleting")
         )
         return {
             "status": "ok",
@@ -99,7 +105,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "cold_dir": str(settings.cold_dir),
             "hot_dir": str(settings.hot_dir),
             "capacity": capacity_snapshot(manager).model_dump(),
-            "active_retrievals": active,
+            "active_retrievals": active_links,
+            "hot_copies": active_copies,
         }
 
     app.include_router(router)

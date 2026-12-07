@@ -9,8 +9,10 @@ services:
       - "8000:8000"
     environment:
       # 12 MiB shared byte cap for concurrent retrievals.  The bundled cold
-      # samples are 1 + 4 + 8 MiB, so 8+4 fill the quota and the third
-      # concurrent retrieval is rejected with HTTP 507.
+      # samples are 1 + 4 + 8 MiB, so 8+4 fill the quota and a concurrent
+      # retrieval of a DIFFERENT video is rejected with HTTP 507 — while
+      # repeated requests for the SAME video share one hot copy (one copy's
+      # quota, one link per request) and stay under the cap.
       HOT_CAPACITY_BYTES: "12582912"
       TTL_MIN_SECONDS: "1"
       TTL_MAX_SECONDS: "604800"

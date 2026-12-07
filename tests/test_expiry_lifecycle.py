@@ -27,12 +27,12 @@ def test_background_reaper_deletes_expired_idle_copy(build_stack):
     r = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 1})
     assert r.status_code == 201, r.text
     rid = r.json()["retrieval_id"]
-    session_dir = stack.hot / rid
-    assert session_dir.exists()
+    copy_dir = stack.hot / r.json()["copy_id"]
+    assert copy_dir.exists()
 
     # The background reaper (interval 0.05s) must delete after TTL expiry.
     assert _wait_until(lambda: stack.client.get(f"/api/retrievals/{rid}").json()["status"] == "deleted")
-    assert not session_dir.exists()
+    assert not copy_dir.exists()
     assert stack.client.get("/healthz").json()["capacity"]["reserved_bytes"] == 0
 
 
@@ -43,7 +43,8 @@ def test_expiry_rejects_new_download_but_keeps_active_one_until_finish(build_sta
 
     r = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 1})
     rid = r.json()["retrieval_id"]
-    session_dir = stack.hot / rid
+    copy_id = r.json()["copy_id"]
+    copy_dir = stack.hot / copy_id
 
     # Simulate a download admitted just before expiry and still in progress.
     session = manager.admit_download(rid)
@@ -56,9 +57,9 @@ def test_expiry_rejects_new_download_but_keeps_active_one_until_finish(build_sta
     # Reap must NOT delete while the download is active.
     report = manager.reap_once().to_dict()
     assert report["deleted_count"] == 0
-    assert any(x["retrieval_id"] == rid and x["active_downloads"] == 1
+    assert any(x["copy_id"] == copy_id and x["active_downloads"] == 1
                for x in report["still_active"])
-    assert session_dir.exists()
+    assert copy_dir.exists()
 
     # New downloads on the expired link are refused at the manager boundary...
     with pytest.raises(LinkExpired):
@@ -79,7 +80,7 @@ def test_expiry_rejects_new_download_but_keeps_active_one_until_finish(build_sta
     assert _wait_until(
         lambda: stack.client.get(f"/api/retrievals/{rid}").json()["status"] == "deleted"
     )
-    assert not session_dir.exists()
+    assert not copy_dir.exists()
     assert stack.client.get("/healthz").json()["capacity"]["reserved_bytes"] == 0
 
     # A late download after reclamation is still reported as an expired link.
@@ -101,13 +102,14 @@ def test_admin_reap_endpoint(build_stack):
     )
     r = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 1})
     rid = r.json()["retrieval_id"]
+    copy_id = r.json()["copy_id"]
     time.sleep(1.2)
 
     resp = stack.client.post("/api/admin/reap")
     assert resp.status_code == 200
     body = resp.json()
     assert body["deleted_count"] == 1
-    assert body["deleted"][0]["retrieval_id"] == rid
+    assert body["deleted"][0]["copy_id"] == copy_id
     assert body["deleted"][0]["released_bytes"] == 1 * MiB
 
     detail = stack.client.get(f"/api/retrievals/{rid}").json()

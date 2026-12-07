@@ -51,19 +51,30 @@ def test_shared_capacity_rejects_but_other_retrievals_keep_working(build_stack):
     specs = [
         make_spec("vid-a", "videos/a.mp4", 2 * MiB, 11),
         make_spec("vid-b", "videos/b.mp4", 4 * MiB, 22),
+        make_spec("vid-c", "videos/c.mp4", 2 * MiB, 33),
     ]
     stack = build_stack(specs=specs, capacity_bytes=6 * MiB)
 
     r1 = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 60})
     assert r1.status_code == 201, r1.text
     rid_a = r1.json()["retrieval_id"]
+    copy_a = r1.json()["copy_id"]
 
     r2 = stack.client.post("/api/retrievals", json={"video_id": "vid-b", "ttl_seconds": 60})
     assert r2.status_code == 201, r2.text
     rid_b = r2.json()["retrieval_id"]
+    copy_b = r2.json()["copy_id"]
 
-    # 2 + 4 == 6 MiB fills the shared cap; another 2 MiB retrieval is rejected.
-    r3 = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 60})
+    # 2 + 4 == 6 MiB fills the shared cap.  A second request for vid-a does NOT
+    # need new quota: it shares the verified copy and gets its own link.
+    r_shared = stack.client.post("/api/retrievals", json={"video_id": "vid-a", "ttl_seconds": 60})
+    assert r_shared.status_code == 201, r_shared.text
+    assert r_shared.json()["copy_id"] == copy_a
+    assert r_shared.json()["retrieval_id"] != rid_a
+    assert stack.client.get("/healthz").json()["capacity"]["reserved_bytes"] == 6 * MiB
+
+    # A 2 MiB retrieval of a video with no usable copy is rejected.
+    r3 = stack.client.post("/api/retrievals", json={"video_id": "vid-c", "ttl_seconds": 60})
     assert r3.status_code == 507
     body = r3.json()
     assert body["error"] == "insufficient_capacity"
@@ -73,12 +84,13 @@ def test_shared_capacity_rejects_but_other_retrievals_keep_working(build_stack):
     assert details["requested_bytes"] == 2 * MiB
     assert details["available_bytes"] == 0
 
-    # Exactly two session directories exist, each with its final file; no temps.
-    session_dirs = [p for p in stack.hot.iterdir() if p.is_dir()]
-    assert sorted(p.name for p in session_dirs) == sorted([rid_a, rid_b])
+    # Exactly two copy directories exist (the shared vid-a link added none),
+    # each with its final file; no temps.
+    copy_dirs = [p for p in stack.hot.iterdir() if p.is_dir()]
+    assert sorted(p.name for p in copy_dirs) == sorted([copy_a, copy_b])
     assert list(stack.hot.rglob("*.part")) == []
-    for rid in (rid_a, rid_b):
-        files = list((stack.hot / rid).iterdir())
+    for cid in (copy_a, copy_b):
+        files = list((stack.hot / cid).iterdir())
         assert len(files) == 1 and not files[0].name.startswith(".")
 
     # The rejected request must not affect existing retrievals: B still downloads.
@@ -89,13 +101,15 @@ def test_shared_capacity_rejects_but_other_retrievals_keep_working(build_stack):
 
     assert stack.client.get("/healthz").json()["capacity"]["reserved_bytes"] == 6 * MiB
 
-    # Release both -> space returns and a new retrieval fits again.
+    # Release every link -> both copies reclaimed, space returns, a new
+    # retrieval fits again.
     assert stack.client.delete(f"/api/retrievals/{rid_a}").status_code == 200
+    assert stack.client.delete(f"/api/retrievals/{r_shared.json()['retrieval_id']}").status_code == 200
     assert stack.client.delete(f"/api/retrievals/{rid_b}").status_code == 200
     assert stack.client.get("/healthz").json()["capacity"]["reserved_bytes"] == 0
     assert list(stack.hot.iterdir()) == []
 
-    r4 = stack.client.post("/api/retrievals", json={"video_id": "vid-b", "ttl_seconds": 60})
+    r4 = stack.client.post("/api/retrievals", json={"video_id": "vid-c", "ttl_seconds": 60})
     assert r4.status_code == 201, r4.text
 
 

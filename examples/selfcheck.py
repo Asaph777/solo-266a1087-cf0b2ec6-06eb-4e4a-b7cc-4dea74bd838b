@@ -8,12 +8,18 @@ small shared capacity, and verifies the required accident-triage behaviours:
 
   1. checksum validation failure -> HTTP 422 and no temp files left behind;
   2. retrieval -> byte-accurate download -> same link reusable;
-  3. shared byte cap -> HTTP 507 while existing retrievals still download,
-     and space is returned after release so a new retrieval fits;
-  4. a download that is still in progress when its TTL expires:
+  3. shared copy: two requests for the same recording get two independent
+     links but only ONE hot copy and one copy's quota; links expire/release
+     independently and the copy is reclaimed after the last link;
+  4. shared byte cap -> HTTP 507 for a video with no usable copy, while a
+     same-video request still shares its copy and other downloads proceed;
+  5. a download that is still in progress when its TTL expires:
        - expiry rejects a NEW download (410);
        - the in-flight download is allowed to finish byte-for-byte;
-       - the hot copy is deleted only afterwards and quota is returned.
+       - the hot copy is deleted only afterwards and quota is returned;
+  6. re-requesting the recording around reclamation: the expired link stays
+     rejected (410), the new request gets a working link, and exactly one
+     copy's quota is held.
 
 Run:
     python3 examples/selfcheck.py
@@ -145,6 +151,22 @@ def poll_status(base: str, rid: str, expected: str, timeout: float = 10.0) -> di
     raise AssertionError(f"retrieval {rid} did not reach status {expected}; last={last}")
 
 
+def poll_copy_status(base: str, copy_id: str, expected: str, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    last = None
+    while time.monotonic() < deadline:
+        resp = http_request(base, "GET", f"/api/copies/{copy_id}")
+        last = resp.json
+        if last and last.get("status") == expected:
+            return last
+        time.sleep(0.1)
+    raise AssertionError(f"copy {copy_id} did not reach status {expected}; last={last}")
+
+
+def reserved_bytes(base: str) -> int:
+    return http_request(base, "GET", "/healthz").json["capacity"]["reserved_bytes"]
+
+
 def start_server(work: Path):
     port = free_port()
     env = os.environ.copy()
@@ -184,6 +206,7 @@ def build_fixture_store(work: Path) -> dict:
         spec("small", "videos/small.mp4", 1 * MiB, 101),
         spec("cap-a", "videos/cap-a.mp4", 3 * MiB, 201),
         spec("cap-b", "videos/cap-b.mp4", 6 * MiB, 202),
+        spec("cap-c", "videos/cap-c.mp4", 3 * MiB, 203),
         spec("long", "videos/long.mp4", 8 * MiB, 301),
         spec("bad", "videos/bad.mp4", 1 * MiB, 401),
     ]
@@ -218,8 +241,8 @@ def main() -> int:
 
         # ------------------------------------------------------------- 1. list
         videos = http_request(base, "GET", "/api/videos")
-        check("manifest lists 5 sample videos",
-              videos.status == 200 and videos.json["count"] == 5,
+        check("manifest lists 6 sample videos",
+              videos.status == 200 and videos.json["count"] == 6,
               f"status={videos.status}")
 
         # ------------------------------------------------- 2. checksum failure
@@ -258,73 +281,136 @@ def main() -> int:
               detail["download_count"] == 2 and detail["active_downloads"] == 0,
               str(detail))
 
-        # Clean the small session so capacity sections start from zero.
+        # Clean the small session so later sections start from zero.
         rel = http_request(base, "DELETE", f"/api/retrievals/{rid_small}")
         check("manual release deletes idle copy", rel.status == 200
               and rel.json["status"] == "deleted", f"status={rel.status}")
+        check("quota returned after release", reserved_bytes(base) == 0)
+
+        # ------------------------------- 4. shared copy: many links, one copy
+        s1 = http_request(base, "POST", "/api/retrievals",
+                          {"video_id": "small", "ttl_seconds": 120})
+        s2 = http_request(base, "POST", "/api/retrievals",
+                          {"video_id": "small", "ttl_seconds": 120})
+        check("two requests for the same video both succeed",
+              s1.status == 201 and s2.status == 201,
+              f"{s1.status}/{s2.status}")
+        link1, link2 = s1.json, s2.json
+        check("two distinct links share ONE copy (same copy_id)",
+              link1["retrieval_id"] != link2["retrieval_id"]
+              and link1["copy_id"] == link2["copy_id"]
+              and link2["links_on_copy"] == 2,
+              f"rids={link1['retrieval_id']},{link2['retrieval_id']} "
+              f"copies={link1['copy_id']},{link2['copy_id']}")
         health = http_request(base, "GET", "/healthz").json
-        check("quota returned after release",
-              health["capacity"]["reserved_bytes"] == 0, str(health["capacity"]))
+        check("only one copy's quota reserved for two links",
+              health["capacity"]["reserved_bytes"] == sizes["small"]
+              and health["capacity"]["reservation_count"] == 1,
+              str(health["capacity"]))
+        copy_doc = http_request(base, "GET", f"/api/copies/{link1['copy_id']}").json
+        check("copies endpoint shows one copy with two links",
+              copy_doc["status"] == "ready" and copy_doc["link_count"] == 2
+              and sorted(copy_doc["links"]) == sorted(
+                  [link1["retrieval_id"], link2["retrieval_id"]]),
+              json.dumps(copy_doc))
+        d1, _ = download_bytes(base, link1["download_url"])
+        d2, _ = download_bytes(base, link2["download_url"])
+        check("both links serve the same verified bytes",
+              hashlib.sha256(d1).hexdigest() == digests["small"]
+              and hashlib.sha256(d2).hexdigest() == digests["small"])
 
-        # ------------------------------------------------- 4. shared capacity
-        ca = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-a", "ttl_seconds": 60})
-        cb = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-b", "ttl_seconds": 60})
-        ca2 = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-a", "ttl_seconds": 60})
-        check("3MiB+6MiB+3MiB reservations fill 12MiB cap",
-              ca.status == 201 and cb.status == 201 and ca2.status == 201,
-              f"{ca.status}/{cb.status}/{ca2.status}")
-        rids_cap = [ca.json["retrieval_id"], cb.json["retrieval_id"], ca2.json["retrieval_id"]]
+        # Release the first link: it dies at once, the copy and link 2 live on.
+        rel1 = http_request(base, "DELETE", f"/api/retrievals/{link1['retrieval_id']}")
+        gone1 = http_request(base, "GET", link1["download_url"])
+        check("released link rejects new downloads immediately (410)",
+              rel1.status == 200 and gone1.status == 410
+              and gone1.json.get("error") == "link_expired",
+              f"release={rel1.status} download={gone1.status}")
+        d2b, _ = download_bytes(base, link2["download_url"])
+        copy_doc = http_request(base, "GET", f"/api/copies/{link1['copy_id']}").json
+        check("copy survives with one live link; quota unchanged",
+              hashlib.sha256(d2b).hexdigest() == digests["small"]
+              and copy_doc["status"] == "ready"
+              and copy_doc["live_link_count"] == 1
+              and reserved_bytes(base) == sizes["small"],
+              json.dumps(copy_doc))
 
-        cb2 = http_request(base, "POST", "/api/retrievals",
-                            {"video_id": "cap-b", "ttl_seconds": 60})
-        check("over-capacity concurrent retrieval rejected with 507",
-              cb2.status == 507 and cb2.json.get("error") == "insufficient_capacity"
-              and cb2.json["details"]["reserved_bytes"] == 12 * MiB
-              and cb2.json["details"]["requested_bytes"] == 6 * MiB,
-              f"status={cb2.status} body={cb2.raw[:300]!r}")
+        # Release the last link: the copy is reclaimed and quota returned.
+        http_request(base, "DELETE", f"/api/retrievals/{link2['retrieval_id']}")
+        final_copy = poll_copy_status(base, link1["copy_id"], "deleted")
+        check("copy reclaimed after the last link was released",
+              final_copy["status"] == "deleted" and reserved_bytes(base) == 0,
+              json.dumps(final_copy))
+
+        # ------------------------------------------------- 5. shared capacity
+        ca = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-a", "ttl_seconds": 120})
+        cb = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-b", "ttl_seconds": 120})
+        cc = http_request(base, "POST", "/api/retrievals", {"video_id": "cap-c", "ttl_seconds": 120})
+        check("3MiB+6MiB+3MiB copies fill the 12MiB cap",
+              ca.status == 201 and cb.status == 201 and cc.status == 201
+              and reserved_bytes(base) == 12 * MiB,
+              f"{ca.status}/{cb.status}/{cc.status} reserved={reserved_bytes(base)}")
+        copy_ids = [ca.json["copy_id"], cb.json["copy_id"], cc.json["copy_id"]]
+
+        blocked = http_request(base, "POST", "/api/retrievals",
+                               {"video_id": "long", "ttl_seconds": 120})
+        check("video without a usable copy rejected with 507 when full",
+              blocked.status == 507 and blocked.json.get("error") == "insufficient_capacity"
+              and blocked.json["details"]["reserved_bytes"] == 12 * MiB
+              and blocked.json["details"]["requested_bytes"] == 8 * MiB,
+              f"status={blocked.status} body={blocked.raw[:300]!r}")
+
+        shared = http_request(base, "POST", "/api/retrievals",
+                              {"video_id": "cap-a", "ttl_seconds": 120})
+        check("same-video request still shares its copy even when cap is full",
+              shared.status == 201 and shared.json["copy_id"] == ca.json["copy_id"]
+              and reserved_bytes(base) == 12 * MiB,
+              f"status={shared.status} body={shared.raw[:200]!r}")
 
         part_files = list(hot.rglob("*.part"))
-        session_dirs = [p for p in hot.iterdir() if p.is_dir()]
-        check("temp files counted/named and only 3 session dirs exist",
-              part_files == [] and sorted(p.name for p in session_dirs) == sorted(rids_cap),
-              f"parts={part_files} dirs={[p.name for p in session_dirs]}")
+        copy_dirs = [p for p in hot.iterdir() if p.is_dir()]
+        check("no temp files and exactly 3 copy dirs for 4 links",
+              part_files == [] and sorted(p.name for p in copy_dirs) == sorted(copy_ids),
+              f"parts={part_files} dirs={[p.name for p in copy_dirs]}")
 
-        other, _ = download_bytes(base, f"/api/retrievals/{cb.json['retrieval_id']}/download")
+        other, _ = download_bytes(base, cb.json["download_url"])
         check("rejected request does not affect other videos (cap-b downloads)",
               hashlib.sha256(other).hexdigest() == digests["cap-b"]
               and len(other) == sizes["cap-b"])
+        shared_dl, _ = download_bytes(base, shared.json["download_url"])
+        check("shared link downloads while cap is full",
+              hashlib.sha256(shared_dl).hexdigest() == digests["cap-a"])
 
-        for rid in rids_cap:
+        for rid in [ca.json["retrieval_id"], cb.json["retrieval_id"],
+                    cc.json["retrieval_id"], shared.json["retrieval_id"]]:
             r = http_request(base, "DELETE", f"/api/retrievals/{rid}")
             assert r.status == 200, r.raw
         http_request(base, "POST", "/api/admin/reap")
         deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            hc = http_request(base, "GET", "/healthz").json
-            if hc["capacity"]["reserved_bytes"] == 0:
-                break
+        while time.monotonic() < deadline and reserved_bytes(base) != 0:
             time.sleep(0.1)
         check("all capacity-section copies reclaimed, quota zero",
-              http_request(base, "GET", "/healthz").json["capacity"]["reserved_bytes"] == 0)
-        check("hot root has no session directories left",
+              reserved_bytes(base) == 0)
+        check("hot root has no copy directories left",
               [p for p in hot.iterdir() if p.is_dir()] == [])
 
         retry = http_request(base, "POST", "/api/retrievals",
-                             {"video_id": "cap-b", "ttl_seconds": 60})
+                             {"video_id": "long", "ttl_seconds": 120})
         check("space returned: previously blocked video can be retrieved again",
               retry.status == 201, f"status={retry.status} body={retry.raw[:200]!r}")
         http_request(base, "DELETE", f"/api/retrievals/{retry.json['retrieval_id']}")
         http_request(base, "POST", "/api/admin/reap")
         poll_status(base, retry.json["retrieval_id"], "deleted")
 
-        # ----------------------------- 5. expiry while download is in progress
+        # ----------------------------- 6. expiry while download is in progress
         long_created = http_request(base, "POST", "/api/retrievals",
                                     {"video_id": "long", "ttl_seconds": 2})
         check("long retrieval ready with 2s TTL", long_created.status == 201,
               f"status={long_created.status} body={long_created.raw[:200]!r}")
         rid_long = long_created.json["retrieval_id"]
+        copy_long = long_created.json["copy_id"]
         long_path = f"/api/retrievals/{rid_long}/download"
-        final_hot_file = hot / rid_long / "long.mp4"
+        final_hot_file = hot / copy_long / "long.mp4"
 
         # Open a real streaming download and read only the first chunk, then
         # keep the connection busy (slow reviewer client) past the TTL.
@@ -344,7 +430,7 @@ def main() -> int:
         reap = http_request(base, "POST", "/api/admin/reap").json
         check("reaper spares copy with active download",
               reap["deleted_count"] == 0
-              and any(x["retrieval_id"] == rid_long for x in reap["still_active"]),
+              and any(x["copy_id"] == copy_long for x in reap["still_active"]),
               json.dumps(reap, ensure_ascii=False))
         check("hot copy still on disk during active download", final_hot_file.exists())
 
@@ -371,11 +457,40 @@ def main() -> int:
         check("hot copy deleted only after download ended",
               final_session["status"] == "deleted"
               and final_session["deleted_at"] is not None
-              and not (hot / rid_long).exists(),
+              and not (hot / copy_long).exists(),
               str(final_session))
-        hc = http_request(base, "GET", "/healthz").json
         check("capacity fully returned after final deletion",
-              hc["capacity"]["reserved_bytes"] == 0, str(hc["capacity"]))
+              reserved_bytes(base) == 0, str(reserved_bytes(base)))
+
+        # -------------------- 7. re-requesting around copy reclamation (TTL=1)
+        first_req = http_request(base, "POST", "/api/retrievals",
+                                 {"video_id": "long", "ttl_seconds": 1})
+        check("short-TTL retrieval ready", first_req.status == 201,
+              f"status={first_req.status}")
+        old_link = first_req.json
+        time.sleep(1.6)  # link expired; the reaper may or may not have run yet
+
+        second_req = http_request(base, "POST", "/api/retrievals",
+                                  {"video_id": "long", "ttl_seconds": 60})
+        check("re-request after expiry succeeds (share-revive, wait, or fresh copy)",
+              second_req.status == 201, f"status={second_req.status} body={second_req.raw[:200]!r}")
+        new_link = second_req.json
+        health = http_request(base, "GET", "/healthz").json
+        check("exactly one copy's quota held after re-request",
+              health["capacity"]["reserved_bytes"] == sizes["long"]
+              and health["capacity"]["reservation_count"] == 1,
+              str(health["capacity"]))
+        new_data, _ = download_bytes(base, new_link["download_url"])
+        check("new link downloads the verified bytes",
+              hashlib.sha256(new_data).hexdigest() == digests["long"])
+        old_dl = http_request(base, "GET", old_link["download_url"])
+        check("the expired old link stays rejected (410)",
+              old_dl.status == 410 and old_dl.json.get("error") == "link_expired",
+              f"status={old_dl.status}")
+
+        http_request(base, "DELETE", f"/api/retrievals/{new_link['retrieval_id']}")
+        poll_copy_status(base, new_link["copy_id"], "deleted")
+        check("quota fully returned at the end", reserved_bytes(base) == 0)
 
         # ------------------------------------------------------------- summary
         passed = sum(1 for _, ok, _ in CHECK_RESULTS if ok)
