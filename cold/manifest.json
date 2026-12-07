@@ -1,0 +1,49 @@
+{
+  "schema_version": "1",
+  "kind": "cold-storage-manifest",
+  "generated_at": "2026-12-06T20:09:35.708443+00:00",
+  "generator": "scripts/make_samples.py",
+  "storage": "local-filesystem",
+  "note": "冷存样例清单：size_bytes 为字节数，sha256 为整文件摘要；取回申请时做完整校验。",
+  "videos": [
+    {
+      "video_id": "cam-east-01-20261206-0800",
+      "path": "videos/cam-east-01-20261206-0800.mp4",
+      "camera": "东门东侧球机",
+      "location": "园区东门 / 东侧通道",
+      "recorded_at": "2026-12-06T08:00:00+08:00",
+      "duration_seconds": 3600,
+      "size_bytes": 1048576,
+      "seed": 3931570177,
+      "note": "早高峰东门人员通行录像（冷存样例，确定性模拟字节）",
+      "filename": "cam-east-01-20261206-0800.mp4",
+      "sha256": "6b6214cf9685837ddbd07623058bbae13ef2feff2da9368f4b230e610b3e7181"
+    },
+    {
+      "video_id": "cam-west-02-20261206-0900",
+      "path": "videos/cam-west-02-20261206-0900.mp4",
+      "camera": "西门西侧枪机",
+      "location": "园区西门 / 货运通道",
+      "recorded_at": "2026-12-06T09:00:00+08:00",
+      "duration_seconds": 1800,
+      "size_bytes": 4194304,
+      "seed": 3394699266,
+      "note": "上午西门货车进出录像（冷存样例，确定性模拟字节）",
+      "filename": "cam-west-02-20261206-0900.mp4",
+      "sha256": "4abde0dfca3ad21068f28dde89869ee4f784600489d1c797b56ae82b5131920d"
+    },
+    {
+      "video_id": "cam-gate-03-20261206-1000",
+      "path": "videos/cam-gate-03-20261206-1000.mp4",
+      "camera": "正门闸机云台",
+      "location": "园区正门 / 闸机广场",
+      "recorded_at": "2026-12-06T10:00:00+08:00",
+      "duration_seconds": 7200,
+      "size_bytes": 8388608,
+      "seed": 1786642435,
+      "note": "正门闸机广场两小时录像（冷存样例，确定性模拟字节，可用于长下载计时演示）",
+      "filename": "cam-gate-03-20261206-1000.mp4",
+      "sha256": "d195e5da782b7ba93b165da47049505b6bd15b017f23b6582a7b83b145459b6b"
+    }
+  ]
+}

@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.pydeps/
+
+# Local hot cache (generated at runtime; cold/ samples ARE committed)
+/hot/
+/examples/.example-downloads/
+
+# Self-check scratch output
+/selfcheck-work/
+
+# OS / editor
+.DS_Store
+*.swp
+.idea/
+.vscode/

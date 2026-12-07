@@ -1,0 +1,12 @@
+.git
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+.pydeps/
+hot/
+examples/.example-downloads/
+selfcheck-work/
+*.md
+!README.md

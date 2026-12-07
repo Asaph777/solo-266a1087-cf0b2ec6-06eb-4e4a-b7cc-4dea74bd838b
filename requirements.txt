@@ -1,0 +1,6 @@
+# Runtime dependencies for the Cold-to-Hot Retrieval API.
+# Versions are pinned to the ones used and verified during development
+# (Python 3.11 locally; the Docker image uses Python 3.12).
+fastapi==0.165.2
+uvicorn[standard]==0.55.0
+pydantic==2.14.4
